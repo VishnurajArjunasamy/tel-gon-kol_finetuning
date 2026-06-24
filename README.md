@@ -7,7 +7,6 @@ Fine-tuning `facebook/nllb-200-1.3B` with LoRA for Telugu → Gondi (Adilabad, `
 ## Repository layout
 
 ```
-TELGON/
 ├── Telugu-Gondi/               ← clone of https://github.com/plural-param/Telugu-Gondi.git
 │   └── Gondi_translation/
 │       └── Postedited/
