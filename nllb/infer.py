@@ -13,58 +13,75 @@ from tqdm import tqdm
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 
 # ─────────────────────────────────────────────
-# 1. CONFIG
-# Update MERGED_MODEL_PATH to point to the merged_full_model folder
-# produced by train.py section 14. The tokenizer and Gondi embedding
-# are already baked into that checkpoint — no PeftModel needed.
+# CONFIG
 # ─────────────────────────────────────────────
-MERGED_MODEL_PATH = "./adapters/nllb_telgon_human_data_june23/merged_full_model"
-TEST_TSV          = "../data/posteditme_splits/test.tsv"
-OUTPUT_DIR        = os.path.join(os.path.dirname(MERGED_MODEL_PATH), "inference")
+MERGED_MODEL_PATH = "./adapters/nllb_telgon_exp2_synth_all_20260804_201845/merged_full_model"
 
-SRC_COL        = "Source_Text"
-TGT_COL        = "Translated_Text"
-SRC_LANG       = "tel_Telu"
-TGT_LANG       = "wsg_Telu"
+# Direction: "tel_gon" | "gon_tel" | "tel_kol" | "kol_tel"
+DIRECTION = "gon_tel"
+
+# Test file — columns swapped automatically for reverse directions
+TEST_TSV = "../data/splits/test.tsv"
+# test.tsv: Source_Text=Telugu, Translated_Text=Gondi
+# tel→gon / tel→kol : src=Source_Text  ref=Translated_Text
+# gon→tel / kol→tel : src=Translated_Text ref=Source_Text
+_TEL_FIRST = DIRECTION.startswith("tel_")
+SRC_COL = "Source_Text"     if _TEL_FIRST else "Translated_Text"
+TGT_COL = "Translated_Text" if _TEL_FIRST else "Source_Text"
+
+BATCH_SIZE     = 16
 MAX_SRC_LENGTH = 256
 MAX_TGT_LENGTH = 256
-BATCH_SIZE     = 16
+
+# Language tokens — must match what train.py used
+_LANG_MAP = {
+    "tel": "tel_Telu",
+    "gon": "wsg_Telu",
+    "kol": "kol_Telu",
+}
+_DIRECTION_LANGS = {
+    "tel_gon": ("tel", "gon"),
+    "gon_tel": ("gon", "tel"),
+    "tel_kol": ("tel", "kol"),
+    "kol_tel": ("kol", "tel"),
+}
+
+src_key, tgt_key = _DIRECTION_LANGS[DIRECTION]
+SRC_LANG = _LANG_MAP[src_key]
+TGT_LANG = _LANG_MAP[tgt_key]
+
+OUTPUT_DIR = os.path.join(
+    os.path.dirname(MERGED_MODEL_PATH),
+    f"inference_{DIRECTION}",
+)
 
 # ─────────────────────────────────────────────
-# 2. LOAD TOKENIZER
-# Tokenizer saved alongside the merged model already has wsg_Telu token.
+# LOAD TOKENIZER + MODEL
 # ─────────────────────────────────────────────
+print(f"Direction : {SRC_LANG} → {TGT_LANG}")
 print("Loading tokenizer …")
 tokenizer = AutoTokenizer.from_pretrained(MERGED_MODEL_PATH)
 tokenizer.src_lang = SRC_LANG
 
-wsg_token_id = tokenizer.convert_tokens_to_ids(TGT_LANG)
-tel_token_id = tokenizer.convert_tokens_to_ids(SRC_LANG)
-print(f"  wsg_Telu token id : {wsg_token_id}")
-print(f"  tel_Telu token id : {tel_token_id}")
+tgt_token_id = tokenizer.convert_tokens_to_ids(TGT_LANG)
+src_token_id = tokenizer.convert_tokens_to_ids(SRC_LANG)
+print(f"  src token id : {src_token_id}")
+print(f"  tgt token id : {tgt_token_id}")
 
-# ─────────────────────────────────────────────
-# 3. LOAD MERGED FULL MODEL
-# LoRA weights are already merged; Gondi embedding is already applied.
-# ─────────────────────────────────────────────
 print("\nLoading merged model …")
 model = AutoModelForSeq2SeqLM.from_pretrained(
     MERGED_MODEL_PATH,
     device_map  = {"": 0},
     torch_dtype = torch.bfloat16,
 )
-model.config.forced_bos_token_id = wsg_token_id
+model.config.forced_bos_token_id = tgt_token_id
 model.eval()
-print("Model loaded and ready.\n")
+print("Model ready.\n")
 
 # ─────────────────────────────────────────────
-# 4. TRANSLATE HELPERS
+# TRANSLATE
 # ─────────────────────────────────────────────
-def translate(src: str, max_new_tokens: int = MAX_TGT_LENGTH) -> str:
-    return translate_batch([src], max_new_tokens=max_new_tokens)[0]
-
-
-def translate_batch(sentences: list, max_new_tokens: int = MAX_TGT_LENGTH) -> list:
+def translate_batch(sentences: list) -> list:
     tokenizer.src_lang = SRC_LANG
     inputs = tokenizer(
         sentences,
@@ -73,99 +90,85 @@ def translate_batch(sentences: list, max_new_tokens: int = MAX_TGT_LENGTH) -> li
         max_length     = MAX_SRC_LENGTH,
         padding        = True,
     ).to("cuda:0")
-
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
-            forced_bos_token_id  = wsg_token_id,
-            max_new_tokens       = max_new_tokens,
+            forced_bos_token_id  = tgt_token_id,
+            max_new_tokens       = MAX_TGT_LENGTH,
             num_beams            = 10,
             no_repeat_ngram_size = 3,
             early_stopping       = True,
         )
-
     return tokenizer.batch_decode(outputs, skip_special_tokens=True)
 
 # ─────────────────────────────────────────────
-# 5. LOAD TEST SET
+# LOAD TEST SET
 # ─────────────────────────────────────────────
-print("Loading test set …")
+print(f"Loading test set: {TEST_TSV}")
 test_rows = []
-with open(TEST_TSV, "r", encoding="utf-8") as f:
-    reader = csv.DictReader(f, delimiter="\t")
-    for row in reader:
+with open(TEST_TSV, encoding="utf-8") as f:
+    for row in csv.DictReader(f, delimiter="\t"):
         src = row[SRC_COL].strip()
         tgt = row[TGT_COL].strip()
         if src and tgt:
             test_rows.append({"src": src, "ref": tgt})
-
-print(f"  Test set: {len(test_rows):,} sentences\n")
+print(f"  {len(test_rows):,} sentence pairs\n")
 
 # ─────────────────────────────────────────────
-# 6. SAMPLE INFERENCE — first 5
+# SAMPLE — first 5
 # ─────────────────────────────────────────────
 print("─" * 60)
-print("Sample Inference — first 5 from test set")
+print(f"Sample — first 5  ({SRC_LANG} → {TGT_LANG})")
 print("─" * 60)
-
 for i, row in enumerate(test_rows[:5]):
-    hyp = translate(row["src"])
-    print(f"\n[{i+1}]")
-    print(f"  Telugu   : {row['src']}")
-    print(f"  Gondi    : {hyp}")
-    print(f"  Reference: {row['ref']}")
+    hyp = translate_batch([row["src"]])[0]
+    print(f"\n[{i+1}]  src : {row['src']}")
+    print(f"     hyp : {hyp}")
+    print(f"     ref : {row['ref']}")
 
 # ─────────────────────────────────────────────
-# 7. FULL TEST SET BATCH INFERENCE
+# FULL INFERENCE
 # ─────────────────────────────────────────────
-print(f"\n{'─' * 60}")
-print(f"Full test set inference (batch_size={BATCH_SIZE}) …")
+print(f"\n{'─'*60}")
+print(f"Full inference  (batch={BATCH_SIZE}) …")
 print("─" * 60)
 
-all_sources    = [r["src"] for r in test_rows]
-all_references = [r["ref"] for r in test_rows]
-all_hypotheses = []
+sources    = [r["src"] for r in test_rows]
+references = [r["ref"] for r in test_rows]
+hypotheses = []
 
-for i in tqdm(range(0, len(all_sources), BATCH_SIZE), desc="Translating"):
-    batch_hyps = translate_batch(all_sources[i : i + BATCH_SIZE])
-    all_hypotheses.extend(batch_hyps)
+for i in tqdm(range(0, len(sources), BATCH_SIZE), desc="Translating"):
+    hypotheses.extend(translate_batch(sources[i : i + BATCH_SIZE]))
 
-print(f"\n  Translated {len(all_hypotheses):,} sentences.")
+print(f"\n  Translated {len(hypotheses):,} sentences.")
 
 # ─────────────────────────────────────────────
-# 8. SAVE PREDICTIONS
+# SAVE PREDICTIONS
 # ─────────────────────────────────────────────
 os.makedirs(OUTPUT_DIR, exist_ok=True)
-predictions_path = os.path.join(OUTPUT_DIR, "predictions.jsonl")
-with open(predictions_path, "w", encoding="utf-8") as f:
-    for src, ref, hyp in zip(all_sources, all_references, all_hypotheses):
-        f.write(json.dumps(
-            {"source": src, "reference": ref, "hypothesis": hyp},
-            ensure_ascii=False
-        ) + "\n")
-print(f"  Predictions saved → {predictions_path}")
+pred_path = os.path.join(OUTPUT_DIR, "predictions.jsonl")
+with open(pred_path, "w", encoding="utf-8") as f:
+    for src, ref, hyp in zip(sources, references, hypotheses):
+        f.write(json.dumps({"source": src, "reference": ref, "hypothesis": hyp},
+                            ensure_ascii=False) + "\n")
+print(f"  Predictions → {pred_path}")
 
 # ─────────────────────────────────────────────
-# 9. COMPUTE chrF++ & BLEU
+# SCORES
 # ─────────────────────────────────────────────
 try:
     import sacrebleu
-
-    chrf = sacrebleu.corpus_chrf(all_hypotheses, [all_references], word_order=2)
-    bleu = sacrebleu.corpus_bleu(all_hypotheses, [all_references])
-
-    print(f"\n{'─' * 60}")
+    chrf = sacrebleu.corpus_chrf(hypotheses, [references], word_order=2)
+    bleu = sacrebleu.corpus_bleu(hypotheses, [references])
+    print(f"\n{'─'*60}")
     print(f"  chrF++ : {chrf.score:.2f}")
     print(f"  BLEU   : {bleu.score:.2f}")
     print("─" * 60)
-
     scores_path = os.path.join(OUTPUT_DIR, "scores.json")
     with open(scores_path, "w") as f:
-        json.dump(
-            {"chrF++": round(chrf.score, 4), "BLEU": round(bleu.score, 4)},
-            f, indent=2
-        )
-    print(f"  Scores saved → {scores_path}")
-
+        json.dump({"direction": DIRECTION,
+                   "chrF++": round(chrf.score, 4),
+                   "BLEU":   round(bleu.score, 4)}, f, indent=2)
+    print(f"  Scores → {scores_path}")
 except ImportError:
     print("\n  sacrebleu not installed — run: pip install sacrebleu")

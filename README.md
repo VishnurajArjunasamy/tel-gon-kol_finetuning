@@ -10,25 +10,87 @@ Fine-tuning `facebook/nllb-200-1.3B` with LoRA for Telugu → Gondi (Adilabad, `
 ├── Telugu-Gondi/               ← clone of https://github.com/plural-param/Telugu-Gondi.git
 │   └── Gondi_translation/
 │       └── Postedited/
-│           ├── Tel_Gon_part1/ 
-│           └── Tel_Gon_part2/
+│           ├── Tel_Gon_part1/
+│           ├── Tel_Gon_part2/
+│           └── Tel_Gon_part3/
 ├── data/
-│   ├── tel_wsg_scraped_jun24.tsv   ← scraped Telugu-Gondi pairs (Telugu_Sentence, Gondi_Sentence)
-│   ├── splits/                     ← created by create_splits.py
-│   │   ├── test.tsv
-│   │   ├── validation.tsv
-│   │   └── train.tsv
-│   ├── combined_train_raw.tsv      ← created by combine.py
-│   └── combined_train_clean.tsv   ← created by preprocess.py
+│   ├── tel_wsg_scraped_jun24.tsv   ← scraped Telugu-Gondi pairs
+│   └── splits/                     ← created by create_splits.py
+│       ├── test.tsv
+│       ├── validation.tsv
+│       └── train.tsv               ← postedited + scraped, normalised, deduped, chunked
 ├── data_preprocessing/
-│   ├── create_splits.py
-│   ├── combine.py
-│   └── preprocess.py
+│   ├── create_splits.py       ← splits + normalization in one step
+│   └── prepare_rating_set.py  ← prep human-eval rating set for inference
 └── nllb/
     ├── train.py
     ├── infer.py
     └── adapters/               ← all training runs land here
 ```
+
+---
+
+## Dataset
+
+### Sources
+
+| Source | Raw pairs | Split destination |
+|---|---:|---|
+| Tel_Gon_part1 (postedited) | 4,971 | 500 test · 500 val · 3,971 train |
+| Tel_Gon_part2 (postedited) | 4,637 | train |
+| Tel_Gon_part3 (postedited) | 4,995 | train |
+| tel_wsg_scraped_jun24.tsv  | 5,604 | train |
+| **Total raw** | **20,207** | |
+
+### Processing (train only)
+
+| Stage | Pairs | Dropped |
+|---|---:|---:|
+| Raw loaded | 19,207 | — |
+| After normalisation (NFC, quotes, whitespace) | 19,207 | 0 |
+| After short-sentence chunking (< 3 words) | 18,410 | 797 |
+| After length-ratio filter (> 4.0) | 18,400 | 10 |
+| After dedup + cross-split source scrub | 17,799 | 601 |
+
+### Final splits
+
+| Split | Sentences | Source |
+|---|---:|---|
+| train | 17,799 | all sources, fully processed |
+| validation | 500 | random sample from Tel_Gon_part1, seed=42 |
+| test | 500 | random sample from Tel_Gon_part1, seed=42 |
+
+Test and validation sets are fixed — re-running `create_splits.py` always produces the same 1,000 sentences.
+
+---
+
+## Results
+
+Model: `nllb_telgon_20260624_144057` — NLLB-200-1.3B + LoRA (r=32, α=64), 10 epochs on 17,799 training pairs.
+
+### Automatic metrics (test set, 500 sentences)
+
+| Metric | Score |
+|---|---:|
+| chrF++ | 37.88 |
+| BLEU | 19.82 |
+
+### Training loss
+
+| Epoch | Train loss | Eval loss |
+|---:|---:|---:|
+| 1  | 4.6447 | 3.6201 |
+| 2  | 3.4768 | 3.0019 |
+| 3  | 3.0703 | 2.7399 |
+| 4  | 2.8419 | 2.5876 |
+| 5  | 2.7048 | 2.4914 |
+| 6  | 2.6115 | 2.4326 |
+| 7  | 2.5494 | 2.3931 |
+| 8  | 2.5207 | 2.3740 |
+| 9  | 2.5059 | 2.3675 |
+| 10 | 2.4902 | 2.3660 |
+
+Best checkpoint: epoch 10 (eval loss 2.3660).
 
 ---
 
@@ -60,71 +122,16 @@ python data_preprocessing/create_splits.py
 
 Output → `data/splits/{train,validation,test}.tsv`
 
+The script also runs the full normalization pipeline on all splits (NFC, quote normalization,
+whitespace collapse, punctuation spacing, length-ratio filter, deduplication) so the output
+files are ready for training with no extra steps.
+
 > When new annotator folders are added under `Postedited/`, just re-run this script.
-> The test and validation sets remain locked to the first 10 files of `Tel_Gon_part1`.
+> The test and validation sets remain locked to the fixed 500-sentence samples from `Tel_Gon_part1`.
 
 ---
 
-## Step 3 — Combine train data from additional sources
-
-`combine.py` merges the postedited train split with any extra TSV sources.
-
-**To add a new source**, open `data_preprocessing/combine.py` and append an entry to `SOURCES`:
-
-```python
-SOURCES = [
-    {
-        "path":    os.path.join(ROOT, "data/splits/train.tsv"),
-        "src_col": "Source_Text",       # ← column name in that file
-        "tgt_col": "Translated_Text",
-        "label":   "postedited",
-    },
-    {
-        "path":    os.path.join(ROOT, "data/tel_wsg_scraped_jun24.tsv"),
-        "src_col": "Telugu_Sentence",   # ← update to match the file's actual headers
-        "tgt_col": "Gondi_Sentence",
-        "label":   "scraped",
-    },
-    # add more sources here — just set src_col / tgt_col to match the file's headers
-]
-```
-
-Then run:
-
-```bash
-python data_preprocessing/combine.py
-```
-
-Output → `data/combined_train_raw.tsv`
-
----
-
-## Step 4 — Preprocess and normalize
-
-```bash
-python data_preprocessing/preprocess.py
-```
-
-Applies in order:
-1. Unicode NFC normalization
-2. Smart/curly quote normalization (16 variants → ASCII `"` or `'`), consecutive quote collapsing
-3. Whitespace collapse (NBSP, zero-width, BOM included)
-4. Punctuation spacing — no space before `, . ? ! ; :`, space after `, ; :`
-5. Drop pairs where either side has fewer than 3 words
-6. Drop exact-duplicate pairs
-7. Drop pairs with character-length ratio > 4.0
-
-Output → `data/combined_train_clean.tsv`
-
-You can also run it on any file:
-
-```bash
-python data_preprocessing/preprocess.py input.tsv output.tsv
-```
-
----
-
-## Step 5 — Train
+## Step 3 — Train
 
 ```bash
 cd nllb
@@ -154,7 +161,7 @@ adapters/nllb_telgon_20240624_143022/
 
 | Variable     | Default                                   | Description                              |
 |--------------|-------------------------------------------|------------------------------------------|
-| `TRAIN_TSV`  | `../data/combined_train_clean.tsv`        | Training data  |
+| `TRAIN_TSV`  | `../data/splits/train.tsv`                | Training data  |
 | `EVAL_TSV`   | `../data/splits/validation.tsv`           | Validation data                          |
 | `HUB_REPO`   | `"<HF_ID>/nllb-telugu-gondi"`             | HuggingFace repo to push to             |
 | `NUM_EPOCHS` | `10`                                      |                                          |
@@ -163,7 +170,7 @@ adapters/nllb_telgon_20240624_143022/
 
 ---
 
-## Step 6 — Inference and evaluation
+## Step 4 — Inference
 
 Open `nllb/infer.py` and set `MERGED_MODEL_PATH` to the `merged_full_model` folder
 from the run you want to evaluate:

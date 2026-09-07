@@ -6,11 +6,13 @@ os.environ["CUDA_VISIBLE_DEVICES"]   = "0"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import csv
+import re
+import unicodedata
 import torch
 import numpy as np
 from datetime import datetime
 from dotenv import load_dotenv
-from datasets import Dataset
+from datasets import Dataset, concatenate_datasets
 from transformers import (
     AutoTokenizer,
     AutoModelForSeq2SeqLM,
@@ -23,221 +25,361 @@ from transformers import (
 from peft import LoraConfig, TaskType, get_peft_model, PeftModel
 
 # ─────────────────────────────────────────────
-# 1. CONFIG
+# TEXT NORMALIZATION  (mirrors create_splits.py)
+# ─────────────────────────────────────────────
+_QUOTE_MAP = [
+    ("“", '"'), ("”", '"'), ("„", '"'), ("‟", '"'),
+    ("″", '"'), ("‶", '"'), ("«", '"'), ("»", '"'),
+    ("‘", "'"), ("’", "'"), ("‚", "'"), ("‛", "'"),
+    ("′", "'"), ("‵", "'"), ("‹", "'"), ("›", "'"),
+    ("`",      "'"),
+]
+_MULTI_DOUBLE    = re.compile(r'"{2,}')
+_MULTI_SINGLE    = re.compile(r"'{2,}")
+_MULTI_SPACE     = re.compile(r"[ \t ​‌‍﻿]+")
+_NO_SPACE_BEFORE = re.compile(r"\s+([,\.?!;:])")
+_SPACE_AFTER     = re.compile(r"([,;:])(?!\s|$)")
+_HAS_WORD        = re.compile(r"\w")
+
+def _normalize(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
+    for src, tgt in _QUOTE_MAP:
+        if src in text:
+            text = text.replace(src, tgt)
+    text = _MULTI_DOUBLE.sub('"', text)
+    text = _MULTI_SINGLE.sub("'", text)
+    text = _MULTI_SPACE.sub(" ", text).strip()
+    text = _NO_SPACE_BEFORE.sub(r"\1", text)
+    text = _SPACE_AFTER.sub(r"\1 ", text)
+    return text.strip()
+
+# ─────────────────────────────────────────────
+# 1. EXPERIMENT CONFIG
+#
+# Set EXP to one of:
+#   "exp1_bidir"          tel↔gon   gold only (25k pairs)
+#   "exp2_synth_all"      tel↔gon   gold + all 72k synth
+#   "exp3_synth_filtered" tel↔gon   gold + synth Sum_PPL ≤ 2000
+#   "exp4_kolami"         tel↔gon + tel↔kol   gold + kolami
+#   "exp5_backtrans"      tel↔gon   gold + 3k backtranslated
+#   "exp6_synth_bt"       tel↔gon   gold + synth Sum_PPL ≤ 2000 + backtranslated
+#   "exp7_all"            tel↔gon   gold + all synth + backtranslated
+#   "exp8_combined"       tel↔gon + tel↔kol   gold + synth PPL≤2000 + backtrans + kolami
+# ─────────────────────────────────────────────
+EXP = "exp8_combined"
+
+EXPERIMENTS = {
+    #                           bidir  synth  synth_ppl  kolami  backtrans
+    "exp1_bidir":          dict(bidir=True,  synth=False, synth_ppl=None, kolami=False, backtrans=False),
+    "exp2_synth_all":      dict(bidir=True,  synth=True,  synth_ppl=None, kolami=False, backtrans=False),
+    "exp3_synth_filtered": dict(bidir=True,  synth=True,  synth_ppl=2000, kolami=False, backtrans=False),
+    "exp4_kolami":         dict(bidir=True,  synth=False, synth_ppl=None, kolami=True,  backtrans=False),
+    "exp5_backtrans":      dict(bidir=True,  synth=False, synth_ppl=None, kolami=False, backtrans=True),
+    "exp6_synth_bt":       dict(bidir=True,  synth=True,  synth_ppl=2000, kolami=False, backtrans=True),
+    "exp7_all":            dict(bidir=True,  synth=True,  synth_ppl=None, kolami=False, backtrans=True),
+    "exp8_combined":       dict(bidir=True,  synth=True,  synth_ppl=2000, kolami=True,  backtrans=True),
+}
+cfg = EXPERIMENTS[EXP]
+
+# ─────────────────────────────────────────────
+# 2. PATHS & KEYS
 # ─────────────────────────────────────────────
 _ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
 load_dotenv(_ENV_PATH)
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
-HUB_REPO = "vishnu-vizz/nllb-telugu-gondi"   # set your HF username/repo-name
+HUB_REPO = "vishnu-vizz/nllb-telugu-gondi"
 
 MODEL_ID    = "facebook/nllb-200-1.3B"
-TRAIN_TSV   = "../data/combined_train_clean.tsv"
-EVAL_TSV    = "../data/splits/validation.tsv"
+TRAIN_TSV   = "../data/splits/train.tsv"        # tel→gon base train
+EVAL_TSV    = "../data/splits/validation.tsv"   # tel→gon only (primary direction)
+SYNTH_TSV      = "../data/root_sub_synth_data.tsv"
+KOLAMI_TSV     = "../data/kolami_splits/train.tsv"
+BACKTRANS_TSV  = "../data/backtranslated/backtranslations.tsv"
+
 _RUN_TS     = datetime.now().strftime("%Y%m%d_%H%M%S")
-OUTPUT_DIR  = f"./adapters/nllb_telgon_{_RUN_TS}"
-LOGGING_DIR = f"./adapters/nllb_logs_{_RUN_TS}"
+OUTPUT_DIR  = f"./adapters/nllb_telgon_{EXP}_{_RUN_TS}"
+LOGGING_DIR = f"./adapters/nllb_logs_{EXP}_{_RUN_TS}"
 
-SRC_COL = "Source_Text"
-TGT_COL = "Translated_Text"
+# Set to a checkpoint path to resume an interrupted run, e.g.:
+#   RESUME_FROM = "./adapters/nllb_telgon_exp2_synth_all_20260803_225624/checkpoint-48936"
+# Set to None to start fresh.
+RESUME_FROM = None
 
-# NLLB language codes
-SRC_LANG = "tel_Telu"   # Telugu — exists in NLLB-200
-TGT_LANG = "wsg_Telu"   # Gondi (Adilabad) — new token we add
-                         # wsg = ISO 639-3 code for Adilabad Gondi
-                         # _Telu = Telugu script suffix (NLLB convention)
+# ─────────────────────────────────────────────
+# 3. LANGUAGE TOKENS
+# ─────────────────────────────────────────────
+SRC_LANG     = "tel_Telu"   # Telugu  — native NLLB token
+GONDI_LANG   = "wsg_Telu"   # Gondi   — new custom token
+KOLAMI_LANG  = "kol_Telu"   # Kolami  — new custom token (exp4 only)
+                             # Update to proper ISO 639-3 code if needed
 
-# Noise scale for Gondi embedding initialization
-# Copies Telugu embedding + small Gaussian noise
-# Small noise = starts close to Telugu phonetics, learns Gondi fast
+# ─────────────────────────────────────────────
+# 4. HYPERPARAMETERS
+# ─────────────────────────────────────────────
 EMBEDDING_NOISE_SCALE = 0.01
+MAX_SRC_LENGTH        = 256
+MAX_TGT_LENGTH        = 256
+LORA_RANK             = 32
+LORA_ALPHA            = 64
+LORA_DROPOUT          = 0.05
+LEARNING_RATE         = 1e-5
+WARMUP_RATIO          = 0.10
+NUM_EPOCHS            = 10
+BATCH_SIZE            = 4
+GRAD_ACC_STEPS        = 4
+EVAL_STRATEGY         = "epoch"
+SAVE_STRATEGY         = "epoch"
+EARLY_STOP_PATIENCE   = 5
+SEED                  = 42
 
-# Training hyper-params
-MAX_SRC_LENGTH      = 256
-MAX_TGT_LENGTH      = 256
-LORA_RANK           = 32
-LORA_ALPHA          = 64
-LORA_DROPOUT        = 0.05
-LEARNING_RATE       = 1e-5
-WARMUP_RATIO        = 0.10
-NUM_EPOCHS          = 10
-BATCH_SIZE          = 8
-GRAD_ACC_STEPS      = 2       # effective batch = 16
-EVAL_STRATEGY       = "epoch"
-SAVE_STRATEGY       = "epoch"
-EARLY_STOP_PATIENCE = 5
-LOAD_BEST_MODEL     = True
-SEED                = 42
+LORA_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]
 
 torch.manual_seed(SEED)
 np.random.seed(SEED)
 
-# NLLB verified layer names (confirmed via named_modules inspection)
-# q_proj, k_proj, v_proj, out_proj → 72x each (enc self + dec self + dec cross)
-# fc1, fc2                         → 48x each (enc FFN + dec FFN)
-LORA_TARGET_MODULES = [
-    "q_proj", "k_proj", "v_proj", "out_proj",
-    "fc1", "fc2",
-]
-
 # ─────────────────────────────────────────────
-# 2. TOKENIZER + ADD GONDI LANGUAGE TOKEN
+# 5. TOKENIZER — add custom language tokens
 # ─────────────────────────────────────────────
 print("Loading tokenizer …")
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 
-# Get Telugu token id BEFORE adding new token
-# Used to initialize Gondi embedding from Telugu
 tel_token_id = tokenizer.convert_tokens_to_ids(SRC_LANG)
-print(f"  Telugu token : {SRC_LANG} → id {tel_token_id}")
+print(f"  Telugu : {SRC_LANG} → id {tel_token_id}")
 
-# Add wsg_Telu as a new special token
-num_added    = tokenizer.add_special_tokens({"additional_special_tokens": [TGT_LANG]})
-wsg_token_id = tokenizer.convert_tokens_to_ids(TGT_LANG)
-print(f"  Gondi token  : {TGT_LANG} → id {wsg_token_id} (num_added={num_added})")
+new_tokens = [GONDI_LANG]
+if cfg["kolami"]:
+    new_tokens.append(KOLAMI_LANG)
+
+n_added = tokenizer.add_special_tokens({"additional_special_tokens": new_tokens})
+gondi_token_id  = tokenizer.convert_tokens_to_ids(GONDI_LANG)
+kolami_token_id = tokenizer.convert_tokens_to_ids(KOLAMI_LANG) if cfg["kolami"] else None
+print(f"  Gondi  : {GONDI_LANG} → id {gondi_token_id}  (added={n_added})")
+if cfg["kolami"]:
+    print(f"  Kolami : {KOLAMI_LANG} → id {kolami_token_id}")
 
 tokenizer.src_lang = SRC_LANG
 
 # ─────────────────────────────────────────────
-# 3. LOAD TSV — FORWARD ONLY (tel → gon)
+# 6. DATA LOADING
 # ─────────────────────────────────────────────
-def load_tsv(path: str) -> Dataset:
+def load_pairs(path, src_col="Source_Text", tgt_col="Translated_Text"):
     rows = []
-    with open(path, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f, delimiter="\t")
-        for row in reader:
-            src = row[SRC_COL].strip()
-            tgt = row[TGT_COL].strip()
+    with open(path, encoding="utf-8") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            src = row[src_col].strip()
+            tgt = row[tgt_col].strip()
             if src and tgt:
                 rows.append({"src": src, "tgt": tgt})
-    print(f"  Loaded {len(rows):,} pairs from {path}")
-    return Dataset.from_list(rows)
+    return rows
 
-print("\nLoading datasets …")
-train_dataset = load_tsv(TRAIN_TSV)
+def load_synth(path, ppl_max=None):
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            tel = _normalize(row["Telugu"].strip())
+            gon = _normalize(row["Gondi"].strip())
+            if not (tel and gon and _HAS_WORD.search(tel) and _HAS_WORD.search(gon)):
+                continue
+            if ppl_max is not None and float(row["Sum_PPL"]) > ppl_max:
+                continue
+            rows.append({"src": tel, "tgt": gon})
+    return rows
 
-if EVAL_TSV and os.path.exists(EVAL_TSV):
-    eval_dataset = load_tsv(EVAL_TSV)
-else:
-    print("  No eval TSV — splitting 5% from train.")
-    split = train_dataset.train_test_split(test_size=0.05, seed=SEED)
-    train_dataset = split["train"]
-    eval_dataset  = split["test"]
+def load_backtrans(path):
+    # backtranslations.tsv: source_file | Gondi (original) | Telugu (backtranslated)
+    # Returns {"src": Telugu_backtrans, "tgt": Gondi_original} — tel→gon format.
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            tel = _normalize(row["Telugu"].strip())
+            gon = _normalize(row["Gondi"].strip())
+            if not (tel and gon and _HAS_WORD.search(tel) and _HAS_WORD.search(gon)):
+                continue
+            rows.append({"src": tel, "tgt": gon})
+    return rows
 
-print(f"  Train: {len(train_dataset):,} | Eval: {len(eval_dataset):,}")
+# Base tel→gon pairs
+base_pairs = load_pairs(TRAIN_TSV)
+print(f"\nBase tel→gon pairs : {len(base_pairs):,}  ({TRAIN_TSV})")
+
+# Synth pairs
+synth_pairs = []
+if cfg["synth"]:
+    synth_pairs = load_synth(SYNTH_TSV, ppl_max=cfg["synth_ppl"])
+    tag = f"Sum_PPL ≤ {cfg['synth_ppl']}" if cfg["synth_ppl"] else "all"
+    print(f"Synth pairs ({tag}): {len(synth_pairs):,}")
+
+# Kolami pairs
+kolami_pairs = []
+if cfg["kolami"]:
+    kolami_pairs = load_pairs(KOLAMI_TSV)
+    print(f"Kolami tel→kol pairs: {len(kolami_pairs):,}")
+
+# Backtranslated pairs (Gondi monolingual → backtranslated Telugu)
+backtrans_pairs = []
+if cfg["backtrans"]:
+    backtrans_pairs = load_backtrans(BACKTRANS_TSV)
+    print(f"Backtrans pairs     : {len(backtrans_pairs):,}")
 
 # ─────────────────────────────────────────────
-# 4. TOKENIZE DATASET
-# src → encoder (input_ids + attention_mask)
-# tgt → decoder (labels) — prepend wsg_Telu BOS token
+# 7. BUILD DIRECTIONAL TRAINING SET
+#    Each example carries its src/tgt language so
+#    tokenization can be applied correctly per direction.
 # ─────────────────────────────────────────────
-def tokenize(batch):
-    # Encoder: Telugu source
-    tokenizer.src_lang = SRC_LANG
-    model_inputs = tokenizer(
-        batch["src"],
-        max_length     = MAX_SRC_LENGTH,
-        truncation     = True,
-        padding        = "max_length",
-        return_tensors = None,
+def make_directional(pairs, src_lang, tgt_lang):
+    return [{"src": p["src"], "tgt": p["tgt"],
+             "src_lang": src_lang, "tgt_lang": tgt_lang}
+            for p in pairs]
+
+all_train = []
+
+# tel→gon (primary): gold + synth (tel→gon format) + backtrans (tel→gon format)
+_tel_gon_pairs = base_pairs + synth_pairs + backtrans_pairs
+tel_gon = make_directional(_tel_gon_pairs, SRC_LANG, GONDI_LANG)
+all_train.extend(tel_gon)
+print(f"\ntel→gon (primary)  : {len(tel_gon):,}")
+
+# gon→tel (reverse): flip all the same pairs
+if cfg["bidir"]:
+    gon_tel = make_directional(
+        [{"src": p["tgt"], "tgt": p["src"]} for p in _tel_gon_pairs],
+        GONDI_LANG, SRC_LANG,
+    )
+    all_train.extend(gon_tel)
+    print(f"gon→tel (reverse)  : {len(gon_tel):,}")
+
+# tel→kol and kol→tel
+if cfg["kolami"]:
+    tel_kol = make_directional(kolami_pairs, SRC_LANG, KOLAMI_LANG)
+    all_train.extend(tel_kol)
+    print(f"tel→kol            : {len(tel_kol):,}")
+    if cfg["bidir"]:
+        kol_tel = make_directional(
+            [{"src": p["tgt"], "tgt": p["src"]} for p in kolami_pairs],
+            KOLAMI_LANG, SRC_LANG,
+        )
+        all_train.extend(kol_tel)
+        print(f"kol→tel (reverse)  : {len(kol_tel):,}")
+
+import random
+random.Random(SEED).shuffle(all_train)
+print(f"\nTotal train examples (after shuffle): {len(all_train):,}")
+
+# ─────────────────────────────────────────────
+# 8. TOKENIZATION
+#    Group by (src_lang, tgt_lang), tokenize each group
+#    with the correct language pair, then concatenate.
+# ─────────────────────────────────────────────
+from collections import defaultdict
+
+def make_tokenize_fn(src_lang, tgt_lang):
+    def tokenize(batch):
+        tokenizer.src_lang = src_lang
+        model_inputs = tokenizer(
+            batch["src"],
+            max_length     = MAX_SRC_LENGTH,
+            truncation     = True,
+            padding        = "max_length",
+            return_tensors = None,
+        )
+        tokenizer.src_lang = tgt_lang
+        labels = tokenizer(
+            batch["tgt"],
+            max_length     = MAX_TGT_LENGTH,
+            truncation     = True,
+            padding        = "max_length",
+            return_tensors = None,
+        )
+        tokenizer.src_lang = SRC_LANG  # reset
+        model_inputs["labels"] = np.array([
+            [-100 if t == tokenizer.pad_token_id else t for t in label]
+            for label in labels["input_ids"]
+        ], dtype=np.int64)
+        return model_inputs
+    return tokenize
+
+def tokenize_group(rows, src_lang, tgt_lang, desc):
+    ds = Dataset.from_list([{"src": r["src"], "tgt": r["tgt"]} for r in rows])
+    return ds.map(
+        make_tokenize_fn(src_lang, tgt_lang),
+        batched        = True,
+        batch_size     = 1000,
+        remove_columns = ["src", "tgt"],
+        desc           = desc,
     )
 
-    # Decoder: Gondi target
-    # Temporarily set src_lang to wsg_Telu so tokenizer
-    # prepends the Gondi BOS token to target sequences
-    tokenizer.src_lang = TGT_LANG
-    labels = tokenizer(
-        batch["tgt"],
-        max_length     = MAX_TGT_LENGTH,
-        truncation     = True,
-        padding        = "max_length",
-        return_tensors = None,
-    )
-    tokenizer.src_lang = SRC_LANG  # reset
-
-    # Mask padding tokens with -100 so loss ignores them
-    model_inputs["labels"] = np.array([
-        [-100 if token == tokenizer.pad_token_id else token
-         for token in label]
-        for label in labels["input_ids"]
-    ], dtype=np.int64)
-    return model_inputs
+# Group by direction
+groups = defaultdict(list)
+for row in all_train:
+    groups[(row["src_lang"], row["tgt_lang"])].append(row)
 
 print("\nTokenizing datasets …")
-train_tokenized = train_dataset.map(
-    tokenize,
-    batched        = True,
-    batch_size     = 1000,
-    remove_columns = ["src", "tgt"],
-    desc           = "Tokenizing train",
-)
-eval_tokenized = eval_dataset.map(
-    tokenize,
-    batched        = True,
-    batch_size     = 1000,
-    remove_columns = ["src", "tgt"],
-    desc           = "Tokenizing eval",
-)
+tokenized_parts = []
+for (src_lang, tgt_lang), rows in groups.items():
+    tok = tokenize_group(rows, src_lang, tgt_lang, f"Tok {src_lang}→{tgt_lang}")
+    tok.set_format(type="torch", columns=["input_ids", "attention_mask", "labels"])
+    tokenized_parts.append(tok)
 
-train_tokenized.set_format(type="torch", columns=["input_ids", "attention_mask", "labels"])
-eval_tokenized.set_format(type="torch",  columns=["input_ids", "attention_mask", "labels"])
-print(f"  Tokenized — Train: {len(train_tokenized):,} | Eval: {len(eval_tokenized):,}")
+train_tokenized = concatenate_datasets(tokenized_parts)
+train_tokenized = train_tokenized.shuffle(seed=SEED)
+
+# Eval: always tel→gon only
+print(f"\nLoading eval set …  ({EVAL_TSV})")
+eval_rows = load_pairs(EVAL_TSV)
+eval_ds   = Dataset.from_list([{"src": r["src"], "tgt": r["tgt"]} for r in eval_rows])
+eval_tokenized = eval_ds.map(
+    make_tokenize_fn(SRC_LANG, GONDI_LANG),
+    batched        = True,
+    batch_size     = 1000,
+    remove_columns = ["src", "tgt"],
+    desc           = "Tok eval",
+)
+eval_tokenized.set_format(type="torch", columns=["input_ids", "attention_mask", "labels"])
+
+print(f"  Train: {len(train_tokenized):,} | Eval: {len(eval_tokenized):,}")
 
 # ─────────────────────────────────────────────
-# 5. MODEL
+# 9. MODEL
 # ─────────────────────────────────────────────
 print("\nLoading model …")
 model = AutoModelForSeq2SeqLM.from_pretrained(
     MODEL_ID,
     device_map = {"": 0},
-    dtype      = torch.bfloat16,  
+    dtype      = torch.bfloat16,
 )
 model.config.use_cache = False
 
 # ─────────────────────────────────────────────
-# 6. RESIZE EMBEDDINGS + INITIALIZE GONDI TOKEN
-#
-# Verified via data_ptr() inspection:
-#   model.shared, encoder.embed_tokens, decoder.embed_tokens, lm_head
-#   ALL share the same memory address — they are the same tensor.
-#   Updating model.shared once propagates to all four automatically.
+# 10. RESIZE EMBEDDINGS + INITIALIZE CUSTOM TOKENS
+#     Copy Telugu embedding + small Gaussian noise
+#     for each new language token.
 # ─────────────────────────────────────────────
-print(f"\nResizing embeddings for new token {TGT_LANG} …")
+print(f"\nResizing embeddings …")
 model.resize_token_embeddings(len(tokenizer))
 
 with torch.no_grad():
-    device = model.model.shared.weight.device   # get model device
+    device     = model.model.shared.weight.device
+    tel_emb    = model.model.shared.weight[tel_token_id].clone().float()
 
-    tel_embedding = model.model.shared.weight[tel_token_id].clone().float()
+    def init_token(token_id, name):
+        noise = torch.normal(0.0, EMBEDDING_NOISE_SCALE * tel_emb.std(),
+                             size=tel_emb.shape).to(device)
+        emb   = (tel_emb + noise).to(model.model.shared.weight.dtype)
+        model.model.shared.weight[token_id] = emb
+        cos = torch.nn.functional.cosine_similarity(
+            tel_emb.unsqueeze(0), emb.float().unsqueeze(0)).item()
+        print(f"  {name} (id={token_id}): cosine sim to Telugu = {cos:.6f}")
 
-    # Create noise on the same device as the model
-    noise = torch.normal(
-        mean = 0.0,
-        std  = EMBEDDING_NOISE_SCALE * tel_embedding.std(),
-        size = tel_embedding.shape,
-    ).to(device)                                # ← move noise to cuda:0
+    init_token(gondi_token_id, GONDI_LANG)
+    if cfg["kolami"]:
+        init_token(kolami_token_id, KOLAMI_LANG)
 
-    gondi_embedding = (tel_embedding + noise).to(model.model.shared.weight.dtype)
-
-    model.model.shared.weight[wsg_token_id] = gondi_embedding
-
-    cos_sim = torch.nn.functional.cosine_similarity(
-        tel_embedding.unsqueeze(0),
-        gondi_embedding.float().unsqueeze(0)
-    ).item()
-    print(f"  Telugu embedding norm : {tel_embedding.norm():.4f}")
-    print(f"  Gondi  embedding norm : {gondi_embedding.float().norm():.4f}")
-    print(f"  Cosine similarity     : {cos_sim:.6f}  (expected ~0.999)")
-
-# Force decoder to start generation with Gondi language token
-model.config.forced_bos_token_id = wsg_token_id
-print(f"  forced_bos_token_id   : {wsg_token_id} ({TGT_LANG})")
+# Primary generation direction → Gondi (infer.py can override per direction)
+model.config.forced_bos_token_id = gondi_token_id
 
 # ─────────────────────────────────────────────
-# 7. LORA CONFIG
-# modules_to_save is intentionally omitted — using it wraps shared in a
-# ModulesToSaveWrapper whose weights don't survive merge_and_unload().
-# The Gondi embedding is saved separately as gondi_embedding.pt instead.
+# 11. LORA
 # ─────────────────────────────────────────────
 print("\nApplying LoRA …")
 lora_config = LoraConfig(
@@ -250,36 +392,35 @@ lora_config = LoraConfig(
     init_lora_weights = "gaussian",
     inference_mode    = False,
 )
-
 model = get_peft_model(model, lora_config)
 model.print_trainable_parameters()
 model.enable_input_require_grads()
 
-
 # ─────────────────────────────────────────────
-# 8. CHECKPOINT EMBEDDING CALLBACK
-# Saves gondi_embedding.pt inside every checkpoint directory so each
-# saved checkpoint is self-contained (embedding + adapter together).
+# 12. CHECKPOINT CALLBACK — save all custom embeddings
 # ─────────────────────────────────────────────
-class SaveGondiEmbeddingCallback(TrainerCallback):
-    def __init__(self, peft_model, wsg_token_id):
-        self._model       = peft_model
-        self._wsg_token_id = wsg_token_id
+class SaveCustomEmbeddingsCallback(TrainerCallback):
+    """Saves every custom language-token embedding at each checkpoint."""
+    def __init__(self, peft_model, token_ids: dict):
+        self._model    = peft_model
+        self._token_ids = token_ids   # {filename: token_id}
 
     def on_save(self, args, state, control, **kwargs):
         ckpt_dir = os.path.join(args.output_dir, f"checkpoint-{state.global_step}")
         if not os.path.isdir(ckpt_dir):
             return
-        with torch.no_grad():
-            emb = (self._model.base_model.model.model.shared
-                   .weight[self._wsg_token_id].cpu().float())
-        torch.save(
-            {"wsg_token_id": self._wsg_token_id, "embedding": emb},
-            os.path.join(ckpt_dir, "gondi_embedding.pt"),
-        )
+        shared = self._model.base_model.model.model.shared.weight
+        for fname, tid in self._token_ids.items():
+            emb = shared[tid].detach().cpu().float()
+            torch.save({"token_id": tid, "embedding": emb},
+                       os.path.join(ckpt_dir, fname))
+
+custom_token_ids = {"gondi_embedding.pt": gondi_token_id}
+if cfg["kolami"]:
+    custom_token_ids["kolami_embedding.pt"] = kolami_token_id
 
 # ─────────────────────────────────────────────
-# 9. DATA COLLATOR
+# 13. DATA COLLATOR
 # ─────────────────────────────────────────────
 collator = DataCollatorForSeq2Seq(
     tokenizer          = tokenizer,
@@ -290,7 +431,7 @@ collator = DataCollatorForSeq2Seq(
 )
 
 # ─────────────────────────────────────────────
-# 10. TRAINING ARGUMENTS
+# 14. TRAINING ARGUMENTS
 # ─────────────────────────────────────────────
 training_args = Seq2SeqTrainingArguments(
     output_dir                  = OUTPUT_DIR,
@@ -308,7 +449,7 @@ training_args = Seq2SeqTrainingArguments(
     eval_strategy               = EVAL_STRATEGY,
     save_strategy               = SAVE_STRATEGY,
     save_total_limit            = NUM_EPOCHS,
-    load_best_model_at_end      = LOAD_BEST_MODEL,
+    load_best_model_at_end      = True,
     metric_for_best_model       = "eval_loss",
     greater_is_better           = False,
     predict_with_generate       = False,
@@ -322,83 +463,79 @@ training_args = Seq2SeqTrainingArguments(
 )
 
 # ─────────────────────────────────────────────
-# 11. TRAINER
+# 15. TRAINER
 # ─────────────────────────────────────────────
 trainer = Seq2SeqTrainer(
-    model         = model,
-    args          = training_args,
-    train_dataset = train_tokenized,
-    eval_dataset  = eval_tokenized,
-    processing_class     = tokenizer,
-    data_collator = collator,
-    callbacks     = [
+    model            = model,
+    args             = training_args,
+    train_dataset    = train_tokenized,
+    eval_dataset     = eval_tokenized,
+    processing_class = tokenizer,
+    data_collator    = collator,
+    callbacks        = [
         EarlyStoppingCallback(
             early_stopping_patience  = EARLY_STOP_PATIENCE,
             early_stopping_threshold = 0.001,
         ),
-        SaveGondiEmbeddingCallback(model, wsg_token_id),
+        SaveCustomEmbeddingsCallback(model, custom_token_ids),
     ],
 )
 
 # ─────────────────────────────────────────────
-# 12. TRAIN
+# 16. TRAIN
 # ─────────────────────────────────────────────
-print("\n🚀 Starting training …")
-trainer.train()
+print(f"\nStarting training — EXP: {EXP}")
+print(f"  bidir={cfg['bidir']}  synth={cfg['synth']}  "
+      f"synth_ppl={cfg['synth_ppl']}  kolami={cfg['kolami']}")
+trainer.train(resume_from_checkpoint=RESUME_FROM)
 
 # ─────────────────────────────────────────────
-# 13. SAVE ADAPTER + TOKENIZER + GONDI EMBEDDING
+# 17. SAVE ADAPTER + EMBEDDINGS
 # ─────────────────────────────────────────────
-print("\nSaving LoRA adapter weights …")
-adapter_save_path = os.path.join(OUTPUT_DIR, "lora_adapter_final")
-trainer.model.save_pretrained(adapter_save_path)
-tokenizer.save_pretrained(adapter_save_path)
-print(f"  Adapter saved to: {adapter_save_path}")
+print("\nSaving LoRA adapter …")
+adapter_path = os.path.join(OUTPUT_DIR, "lora_adapter_final")
+trainer.model.save_pretrained(adapter_path)
+tokenizer.save_pretrained(adapter_path)
 
-# Save the Gondi embedding separately so infer.py can apply it after
-# merge_and_unload() without needing modules_to_save plumbing.
-embedding_save_path = os.path.join(adapter_save_path, "gondi_embedding.pt")
-with torch.no_grad():
-    gondi_emb = trainer.model.base_model.model.model.shared.weight[wsg_token_id].cpu().float()
-torch.save(
-    {"wsg_token_id": wsg_token_id, "embedding": gondi_emb},
-    embedding_save_path,
-)
-print(f"  Gondi embedding saved to: {embedding_save_path}")
+shared = trainer.model.base_model.model.model.shared.weight
+for fname, tid in custom_token_ids.items():
+    emb = shared[tid].detach().cpu().float()
+    torch.save({"token_id": tid, "embedding": emb},
+               os.path.join(adapter_path, fname))
+    print(f"  Saved {fname}")
 
 # ─────────────────────────────────────────────
-# 14. MERGE BEST ADAPTER → FULL MODEL → PUSH TO HUB
-# Load a fresh base model, apply the best adapter from disk, merge,
-# restore the Gondi embedding, then push as a private HF repo.
+# 18. MERGE → FULL MODEL → PUSH TO HUB
 # ─────────────────────────────────────────────
 print("\nMerging LoRA adapter into base model …")
-base_for_merge = AutoModelForSeq2SeqLM.from_pretrained(
-    MODEL_ID,
-    device_map = {"": 0},
-    torch_dtype = torch.bfloat16,
+base = AutoModelForSeq2SeqLM.from_pretrained(
+    MODEL_ID, device_map={"": 0}, torch_dtype=torch.bfloat16
 )
-base_for_merge.resize_token_embeddings(len(tokenizer))
-base_for_merge.config.forced_bos_token_id = wsg_token_id
+base.resize_token_embeddings(len(tokenizer))
+base.config.forced_bos_token_id = gondi_token_id
 
-peft_for_merge = PeftModel.from_pretrained(base_for_merge, adapter_save_path)
-merged_model   = peft_for_merge.merge_and_unload()
+merged = PeftModel.from_pretrained(base, adapter_path).merge_and_unload()
 
-# Restore Gondi embedding (not part of LoRA weights)
-payload = torch.load(embedding_save_path, map_location="cpu")
-with torch.no_grad():
-    merged_model.model.shared.weight[payload["wsg_token_id"]] = (
-        payload["embedding"]
-        .to(merged_model.model.shared.weight.dtype)
-        .to(merged_model.model.shared.weight.device)
-    )
-print("  Embedding restored in merged model.")
+# Restore all custom embeddings
+for fname, tid in custom_token_ids.items():
+    payload = torch.load(os.path.join(adapter_path, fname), map_location="cpu")
+    with torch.no_grad():
+        merged.model.shared.weight[payload["token_id"]] = (
+            payload["embedding"]
+            .to(merged.model.shared.weight.dtype)
+            .to(merged.model.shared.weight.device)
+        )
+    print(f"  Restored {fname}")
 
-merged_save_path = os.path.join(OUTPUT_DIR, "merged_full_model")
-merged_model.save_pretrained(merged_save_path)
-tokenizer.save_pretrained(merged_save_path)
-print(f"  Merged model saved to: {merged_save_path}")
+merged_path = os.path.join(OUTPUT_DIR, "merged_full_model")
+merged.save_pretrained(merged_path)
+tokenizer.save_pretrained(merged_path)
+print(f"  Merged model saved → {merged_path}")
 
-print(f"\nPushing merged model to Hub as private repo: {HUB_REPO} …")
-merged_model.push_to_hub(HUB_REPO, token=HF_TOKEN, private=True)
-tokenizer.push_to_hub(HUB_REPO, token=HF_TOKEN, private=True)
-print("  Done.")
+if HF_TOKEN:
+    print(f"\nPushing to Hub: {HUB_REPO} …")
+    merged.push_to_hub(HUB_REPO, token=HF_TOKEN, private=True)
+    tokenizer.push_to_hub(HUB_REPO, token=HF_TOKEN, private=True)
+    print("  Done.")
+else:
+    print("\nNo HF_TOKEN — skipping Hub push.")
